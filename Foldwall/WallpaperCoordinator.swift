@@ -23,6 +23,10 @@ final class WallpaperCoordinator {
         var videoCount = 0
         var remoteCount = 0
         var photosCount = 0
+        /// 使用者已勾選至少一個照片相簿（與快取張數無關）。
+        var photosConfigured = false
+        /// 已啟用至少一個網路**圖片**來源（影片來源不算；與快取張數無關）。
+        var remoteImagesConfigured = false
         var sourceError: String?
         var nextDue: Date?
         /// 背景還在走資料夾。池數會邊掃邊長，UI 據此說明。
@@ -50,9 +54,11 @@ final class WallpaperCoordinator {
         /// 正在背景下載的下一支，檔名。選單列用來解釋「按了下一片為什麼沒換」。
         var downloadingNext: String?
 
-        /// 三種來源都沒有才算「還沒設定」。
+        /// 尚未設定任何來源（資料夾／離線資料夾／相簿／網路圖片）才算「還沒設定」。
+        /// 快取張數只代表可用性，不參與此判斷——已設定但池空應走「來源無可用影像」。
         var hasNoSources: Bool {
-            sourceCount == 0 && offlineCount == 0 && remoteCount == 0 && photosCount == 0
+            sourceCount == 0 && offlineCount == 0
+                && !photosConfigured && !remoteImagesConfigured
         }
     }
 
@@ -838,6 +844,12 @@ final class WallpaperCoordinator {
     private func performRefresh() async {
         await reloadFolders()
 
+        // 來源「已設定」與快取是否有圖分開：暫停規則前就更新，選單才不會把空快取誤報成未設定。
+        status.photosConfigured = !settings.photoAlbums.isEmpty
+        status.remoteImagesConfigured = settings.remoteSources.contains {
+            $0.isEnabled && $0.kind.media == .image
+        }
+
         focus.refresh()
         let context = RuleContext(onBattery: Self.isOnBattery, activeFocusModeID: focus.activeModeID)
         let effects = SourceRuleEngine.effects(rules: settings.sourceRules, context: context)
@@ -983,16 +995,20 @@ final class WallpaperCoordinator {
         }
 
         cycleNonce &+= 1
+        // 只在零資料夾且相簿／網路池實際有圖時降級；有資料夾時維持嚴格展示歷史。
+        let allowHistoryFallback = indexRoots.isEmpty
+            && (!fromPhotos.isEmpty || !fromRemote.isEmpty)
         do {
             let outcome = try await pipeline.refresh(
                 displays: displays, skipIDs: skipIDs, pool: pool,
                 effect: settings.effect, tier: tier, cycleNonce: cycleNonce,
                 pieceCountOverride: settings.montagePieceCount,
-                showCredits: settings.showCredits, repeatPolicy: settings.displayRepeatPolicy
+                showCredits: settings.showCredits, repeatPolicy: settings.displayRepeatPolicy,
+                allowHistoryFallback: allowHistoryFallback
             )
             status.poolWasEmpty = outcome.poolWasEmpty
             // os.Logger 的字串是 OSLogMessage 字面量，不能用 + 串
-            Log.pipeline.info("已更新 \(outcome.written.count) 螢，跳過 \(outcome.skipped.count) 螢，池 \(pool.count) 張／\(pool.groups.count) 個來源")
+            Log.pipeline.info("已更新 \(outcome.written.count) 螢，跳過 \(outcome.skipped.count) 螢，池 \(pool.count) 張／\(pool.groups.count) 個來源，空池=\(outcome.poolWasEmpty)，歷史降級=\(allowHistoryFallback)")
             syncAggregateFolder()
             pruneWallpaperImageCache(written: outcome.written, displays: displays)
         } catch {
