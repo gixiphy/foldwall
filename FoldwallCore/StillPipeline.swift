@@ -177,7 +177,8 @@ public struct StillPipeline: Sendable {
         cycleNonce: UInt64,
         pieceCountOverride: Int? = nil,
         showCredits: Bool = true,
-        repeatPolicy: DisplayRepeatPolicy = DisplayRepeatPolicy()
+        repeatPolicy: DisplayRepeatPolicy = DisplayRepeatPolicy(),
+        allowHistoryFallback: Bool = false
     ) async throws -> Outcome {
         var outcome = Outcome()
         guard tier != .paused else { return outcome }
@@ -202,11 +203,26 @@ public struct StillPipeline: Sendable {
 
             // 多要一張給背景：背景是低透明度鋪滿的那層，用掉一張片就會重複。
             // 池不夠時 loadPieces 自然會少給，合成端減少片數並使用純底色。
-            let loaded = await loadPieces(
+            let excluding = history?.excludedKeys(policy: repeatPolicy) ?? []
+            var loaded = await loadPieces(
                 from: pool, count: count + 1, seed: seed,
                 canvas: display.canvas,
                 includeCredits: showCredits,
-                excluding: history?.excludedKeys(policy: repeatPolicy) ?? [])
+                excluding: excluding)
+            // 零資料夾有限快取：歷史排光後仍允許跨輪重用，但單張蒙太奇內不重複。
+            // 降級後仍須至少兩個不同可解碼來源，否則保留現桌布（單圖覆寫不算輪換）。
+            if loaded.pieces.isEmpty && allowHistoryFallback
+                && Self.distinctSourceKeyCount(in: pool) >= 2 {
+                loaded = await loadPieces(
+                    from: pool, count: count + 1, seed: seed,
+                    canvas: display.canvas,
+                    includeCredits: showCredits,
+                    excluding: [])
+                if Set(loaded.keys).count < 2 {
+                    outcome.poolWasEmpty = true
+                    continue
+                }
+            }
             let pieces = loaded.pieces
             guard !pieces.isEmpty else {
                 // 這台沒圖可用 → 保留現桌布，不寫黑圖
@@ -235,6 +251,13 @@ public struct StillPipeline: Sendable {
 
         try? prune(currentNonce: cycleNonce)
         return outcome
+    }
+
+    /// 池內不同標準化來源路徑數（壞檔也算路徑；解碼成敗由 loadPieces 另判）。
+    private static func distinctSourceKeyCount(in pool: SourcePool) -> Int {
+        Set(pool.groups.flatMap(\.paths).map {
+            DisplayHistory.key(for: SourcePool.url($0))
+        }).count
     }
 
     /// 把磁碟上最新那張合成結果補設到這台螢幕**目前的** Space。

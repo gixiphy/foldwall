@@ -316,6 +316,141 @@ final class StillPipelineTests: XCTestCase {
         }
     }
 
+    // MARK: - 零資料夾歷史耗盡降級
+
+    /// 記錄每輪合成用了哪些片的取樣色，斷言單張蒙太奇內來源不重複。
+    private final class RecordingComposer: MontageComposing, @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var rounds: [[UInt32]] = []
+
+        func compose(pieces: [MontagePiece], canvas: CGSize,
+                     recipe: MontageRecipe, effect: PostProcess) throws -> CGImage {
+            let samples = pieces.map { Self.sample($0.image) }
+            lock.withLock { rounds.append(samples) }
+            XCTAssertEqual(Set(samples).count, samples.count,
+                           "單張蒙太奇內不可重複來源圖")
+            return TestImage.solid(0, 0, 0)
+        }
+
+        private static func sample(_ image: CGImage) -> UInt32 {
+            var pixel: UInt32 = 0
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(
+                data: &pixel, width: 1, height: 1,
+                bitsPerComponent: 8, bytesPerRow: 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return pixel
+        }
+    }
+
+    /// 選出 `drawnPieceCount(ceiling: 3) == 3` 的 nonce，讓首輪能吃光 3 張池。
+    private func nonceDrawingAllThree(for display: DisplayTarget, avoiding: UInt64? = nil) throws -> UInt64 {
+        try XCTUnwrap((UInt64(1)...2000).first {
+            guard $0 != avoiding else { return false }
+            let seed = SeededGenerator.seed(cycleNonce: $0, displayUUID: display.uuid)
+            return StillPipeline.drawnPieceCount(ceiling: 3, seed: seed) == 3
+        })
+    }
+
+    func testHistoryExhaustionFallbackRotatesFinitePhotoPool() async throws {
+        let history = DisplayHistory()
+        let composer = RecordingComposer()
+        let pipeline = StillPipeline(composer: composer, desktop: desktop, paths: paths,
+                                     history: history)
+        let source = SourcePool(pool)
+        let firstNonce = try nonceDrawingAllThree(for: displayA)
+        let secondNonce = try nonceDrawingAllThree(for: displayA, avoiding: firstNonce)
+
+        let first = try await pipeline.refresh(
+            displays: [displayA], skipIDs: [], pool: source,
+            effect: .none, tier: .full, cycleNonce: firstNonce,
+            pieceCountOverride: 3)
+        XCTAssertEqual(first.written, [displayA.id])
+        let excluded = history.excludedKeys(policy: DisplayRepeatPolicy())
+        XCTAssertEqual(excluded.count, 3, "首輪應把池內 3 張全部記入歷史")
+        for url in pool {
+            XCTAssertTrue(excluded.contains(DisplayHistory.key(for: url)))
+        }
+        let firstURL = try XCTUnwrap(desktop.calls.last?.url)
+
+        // 重現：未開降級時第二輪寫出為空（歷史排光）
+        let blocked = try await pipeline.refresh(
+            displays: [displayA], skipIDs: [], pool: source,
+            effect: .none, tier: .full, cycleNonce: secondNonce,
+            pieceCountOverride: 3, allowHistoryFallback: false)
+        XCTAssertTrue(blocked.written.isEmpty, "未開降級時歷史耗盡必須寫不出新桌布")
+        XCTAssertTrue(blocked.poolWasEmpty)
+
+        let second = try await pipeline.refresh(
+            displays: [displayA], skipIDs: [], pool: source,
+            effect: .none, tier: .full, cycleNonce: secondNonce,
+            pieceCountOverride: 3, allowHistoryFallback: true)
+        XCTAssertEqual(second.written, [displayA.id])
+        XCTAssertFalse(second.poolWasEmpty)
+        let secondURL = try XCTUnwrap(desktop.calls.last?.url)
+        XCTAssertNotEqual(firstURL, secondURL, "降級輪換必須換檔名／寫出不同桌布")
+        XCTAssertEqual(composer.rounds.count, 2, "只有成功寫出的兩輪會進合成")
+    }
+
+    func testHistoryFallbackDoesNotBypassAvailableFreshImage() async throws {
+        let history = DisplayHistory()
+        history.record([DisplayHistory.key(for: pool[0])])
+        let composer = RecordingComposer()
+        let pipeline = StillPipeline(composer: composer, desktop: desktop, paths: paths,
+                                     history: history)
+        let usedColor = TestImage.solid(0.0 / 3, 0.5, 0.5, size: 300)
+        // pool[0] 是 index0 的色；另兩張應可被抽到。取樣色與 pool[0] 不同即未提早重用。
+        var usedSample: UInt32 = 0
+        do {
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(
+                data: &usedSample, width: 1, height: 1,
+                bitsPerComponent: 8, bytesPerRow: 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            ctx.draw(usedColor, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        }
+
+        let result = try await pipeline.refresh(
+            displays: [displayA], skipIDs: [], pool: SourcePool(pool),
+            effect: .none, tier: .full, cycleNonce: 11,
+            pieceCountOverride: 3, allowHistoryFallback: true)
+        XCTAssertEqual(result.written, [displayA.id])
+        let samples = try XCTUnwrap(composer.rounds.first)
+        XCTAssertFalse(samples.contains(usedSample),
+                       "尚有未展示圖時不可提早走歷史降級重用已展示圖")
+    }
+
+    func testHistoryFallbackKeepsEmptyAndSingleImageHonest() async throws {
+        let history = DisplayHistory()
+        let pipeline = StillPipeline(desktop: desktop, paths: paths, history: history)
+
+        let empty = try await pipeline.refresh(
+            displays: [displayA], skipIDs: [], pool: SourcePool([]),
+            effect: .none, tier: .full, cycleNonce: 1, allowHistoryFallback: true)
+        XCTAssertTrue(empty.written.isEmpty)
+        XCTAssertTrue(empty.poolWasEmpty)
+
+        history.record([DisplayHistory.key(for: pool[0])])
+        let single = try await pipeline.refresh(
+            displays: [displayA], skipIDs: [], pool: SourcePool([pool[0]]),
+            effect: .none, tier: .full, cycleNonce: 2, allowHistoryFallback: true)
+        XCTAssertTrue(single.written.isEmpty, "僅一張不可覆寫冒充輪換")
+        XCTAssertTrue(single.poolWasEmpty)
+
+        let broken = root.appending(path: "fallback-broken.jpg")
+        try Data("garbage".utf8).write(to: broken)
+        history.record([DisplayHistory.key(for: pool[1]), DisplayHistory.key(for: broken)])
+        let mixed = try await pipeline.refresh(
+            displays: [displayA], skipIDs: [], pool: SourcePool([pool[1], broken]),
+            effect: .none, tier: .full, cycleNonce: 3, allowHistoryFallback: true)
+        XCTAssertTrue(mixed.written.isEmpty, "一好一壞解碼後不足兩個來源")
+        XCTAssertTrue(mixed.poolWasEmpty)
+        XCTAssertTrue(desktop.calls.isEmpty)
+    }
+
     // MARK: - 共存與空池
 
     func testSkippedDisplayIsNeverWritten() async throws {
